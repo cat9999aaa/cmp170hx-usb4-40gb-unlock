@@ -1,0 +1,28 @@
+# Build & Python artifacts
+__pycache__/
+*.py[cod]
+*.o
+*.ko
+*.ko.zst
+*.mod
+*.mod.c
+*.mod.o
+*.cmd
+.*.cmd
+Module.symvers
+modules.order
+
+# Local logs, backups, caches, and temporary sandboxes
+*.log
+*.bak
+*.tmp
+.cache/
+tmp/
+dist/
+build/
+
+# Local environment & private key files
+.env
+.env.*
+*.key
+*.pem

@@ -1,0 +1,789 @@
+--- a/kernel/gpu_unlock/config.c
++++ b/kernel/gpu_unlock/config.c
+@@ -303,6 +303,20 @@
+ 	return options;
+ }
+ 
++bool gu_config_unlock_any(void)
++{
++	struct gu_rule *rule;
++
++	if (target_all)
++		return !all_rule || !(all_rule->specified & GU_OPT_UNLOCK) ||
++		       (all_rule->options.enabled & GU_OPT_UNLOCK);
++	list_for_each_entry(rule, &rules, node)
++		if (!(rule->specified & GU_OPT_UNLOCK) ||
++		    (rule->options.enabled & GU_OPT_UNLOCK))
++			return true;
++	return false;
++}
++
+ void gu_config_report_unmatched(void)
+ {
+ 	struct gu_rule *rule;
+--- a/kernel/gpu_unlock/config.h
++++ b/kernel/gpu_unlock/config.h
+@@ -3,6 +3,7 @@
+ #define GPU_UNLOCK_CONFIG_H
+ 
+ #include <linux/bits.h>
++#include <linux/types.h>
+ 
+ #include "hbm.h"
+ 
+@@ -20,6 +21,7 @@
+ 
+ int gu_config_init(void);
+ struct gu_options gu_config_resolve(const char *pci_name);
++bool gu_config_unlock_any(void);
+ void gu_config_report_unmatched(void);
+ 
+ #endif
+--- a/kernel/gpu_unlock/fuses.h
++++ b/kernel/gpu_unlock/fuses.h
+@@ -4,7 +4,8 @@
+ 
+ struct gu_device;
+ 
+-/* Record the card's fuse block after its boot unlock, which returned unlock.
++/* Record the card's fuse block ONLY after a successful boot unlock (never on
++ * failure/quarantine/retained, which must not map BAR0 or write fuse regs).
+  * The caller holds pci_dev_lock and no driver is bound. Cards may be captured
+  * concurrently. */
+ void gu_fuses_capture(const struct gu_device *device, int unlock);
+--- a/kernel/gpu_unlock/main.c
++++ b/kernel/gpu_unlock/main.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ #include <linux/async.h>
++#include <linux/delay.h>
+ #include <linux/err.h>
+ #include <linux/init.h>
+ #include <linux/io.h>
+@@ -31,6 +32,13 @@
+ module_param(resume, bool, 0644);
+ MODULE_PARM_DESC(resume, "Global switch for restoring unlocks after system suspend (default: on)");
+ 
++static unsigned int card_wait_ms = 15000;
++module_param(card_wait_ms, uint, 0444);
++MODULE_PARM_DESC(card_wait_ms, "Max milliseconds to wait for a target PCI card and BAR0 assignment at load (default: 15000, 0 disables)");
++
++module_param_named(usb4_quarantined, gu_usb4_quarantined, bool, 0444);
++MODULE_PARM_DESC(usb4_quarantined, "Read-only latch set when a USB4 unlock failure suppresses FLR until cold power-cycle");
++
+ /* A target card. Those unlocked at boot stay listed, with a reference, to be
+  * unlocked again after each resume. */
+ struct card {
+@@ -38,6 +46,8 @@
+ 	struct gu_device device;
+ 	struct gu_options options;
+ 	bool unlocked;
++	bool attempted;
++	int unlock_error;
+ 	bool prepared;
+ 	struct device *pm;
+ 	struct gu_runtime_pm *runtime_pm;
+@@ -74,9 +84,19 @@
+ 	int ret;
+ 
+ 	pci_dev_lock(pdev);
+-	ret = pdev->driver ? -EBUSY : gpu_unlock_run(&card->device, &shared, GU_UNLOCK_BOOT);
+-	if (!pdev->driver)
+-		gu_fuses_capture(&card->device, ret);
++	card->attempted = !pdev->driver;
++	ret = card->attempted ? gpu_unlock_run(&card->device, &shared, GU_UNLOCK_BOOT) : -EBUSY;
++	if (!ret && device_has_driver_override(&pdev->dev)) {
++		pci_err(pdev, "gpu_unlock: PCI driver_override still present after unlock; refusing handoff\n");
++		ret = -EIO;
++	}
++	if (card->attempted) {
++		/* Only successful unlocks may map BAR0 and write FUSEADDR/FUSECTRL;
++		 * failed/quarantined/retained cards must not be touched here. */
++		if (!ret)
++			gu_fuses_capture(&card->device, ret);
++		card->unlock_error = ret;
++	}
+ 	pci_dev_unlock(pdev);
+ 	if (ret)
+ 		pci_err(pdev, "gpu_unlock: unlock failed (%d)\n", ret);
+@@ -372,6 +392,41 @@
+ 		queue_relink(card, GU_RELINK_SETTLE);
+ }
+ 
++/* A selected card is only ready for SEC2 once PCI hotplug has assigned BAR0.
++ *
++ * Reference ownership: next_supported(from) passes from to pci_get_device(),
++ * which always consumes (pci_dev_put) from before returning the next match
++ * with a +1 reference. Each loop iteration therefore owns exactly one ref:
++ *  - not-ready / continue: keep the ref; the next next_supported(pdev) call
++ *    consumes it (never put it here, or pci_get_device() would double-put);
++ *  - found / break: we still hold the +1 ref, released once after the loop;
++ *  - end of list: next_supported(last) returns NULL after consuming last,
++ *    so pdev is NULL and there is nothing left to release.
++ */
++static bool target_card_present(void)
++{
++	struct pci_dev *pdev = NULL;
++	const struct gu_card *recipe;
++	bool found = false;
++
++	while ((pdev = next_supported(pdev, &recipe))) {
++		struct gu_options options = gu_config_resolve(pci_name(pdev));
++		struct resource *bar0 = &pdev->resource[0];
++
++		if ((options.enabled & GU_OPT_UNLOCK) &&
++		    (bar0->flags & IORESOURCE_MEM) &&
++		    !(bar0->flags & (IORESOURCE_UNSET | IORESOURCE_DISABLED)) &&
++		    bar0->parent && pci_resource_start(pdev, 0) &&
++		    pci_resource_len(pdev, 0) >= GU_SEC2_FALCON2_BASE + GU_FALCON2_WINDOW_SIZE) {
++			found = true;
++			break;
++		}
++	}
++	if (pdev)
++		pci_dev_put(pdev);
++	return found;
++}
++
+ static int collect_cards(void)
+ {
+ 	struct pci_dev *pdev = NULL;
+@@ -394,8 +449,6 @@
+ 			 !!(options.enabled & GU_OPT_RUNTIME_RESUME),
+ 			 !!(options.enabled & GU_OPT_VRAM_TEMPS),
+ 			 gu_hbm_mode_names[options.hbm.mode]);
+-		if (options.enabled & GU_OPT_VRAM_TEMPS)
+-			gu_vram_add(pdev, kind);
+ 		if (!(options.enabled & GU_OPT_UNLOCK))
+ 			continue;
+ 		card = kzalloc(sizeof(*card), GFP_KERNEL);
+@@ -417,12 +470,23 @@
+ static int activate_cards(void)
+ {
+ 	struct card *card, *next;
++	unsigned int attempted = 0, unlocked = 0;
++	int first_error = 0;
+ 	int ret;
+ 
+ 	if (list_empty(&cards))
+ 		return 0;
+ 	/* nvidia loads once this returns: every card must be finished by then. */
+ 	unlock_cards();
++	list_for_each_entry(card, &cards, node) {
++		if (card->attempted) {
++			attempted++;
++			if (card->unlocked)
++				unlocked++;
++			else if (!first_error)
++				first_error = card->unlock_error;
++		}
++	}
+ 	ret = gu_overrides_publish();
+ 	if (ret)
+ 		return ret;
+@@ -430,7 +494,27 @@
+ 	list_for_each_entry_safe(card, next, &cards, node)
+ 		if (!card->unlocked)
+ 			drop_card(card);
++	if (attempted && !unlocked) {
++		if (!gu_retained_cards && !gu_quarantined_cards) {
++			pr_err("gpu_unlock: all %u unlock attempt(s) failed with zero card writes; unloading cleanly so hotplug can retry\n",
++			       attempted);
++			return first_error ? first_error : -EIO;
++		}
++		/* Retained DMA or post-write/unproven failures keep module text
++		 * pinned (preserving driver_override and the usb4_quarantined
++		 * latch until cold power-off), but register no PM/HBM/vram/relink
++		 * hooks. Every failed card holds driver_override so nvidia and
++		 * nouveau cannot bind it. */
++		pr_err("gpu_unlock: all %u unlock attempt(s) failed (%u DMA-retained, %u quarantine-pinned); pinning quarantined module until cold power-cycle\n",
++		       attempted, gu_retained_cards, gu_quarantined_cards);
++		return 0;
++	}
++	/* Only successfully unlocked cards remain: failed cards were dropped
++	 * above and all-fail quarantine returns early with vrams empty, so
++	 * gu_vram_publish() in gpu_unlock_init() is a no-op on quarantine. */
+ 	list_for_each_entry(card, &cards, node) {
++		if (card->options.enabled & GU_OPT_VRAM_TEMPS)
++			gu_vram_add(card->device.pdev, card->device.recipe->family->vram);
+ 		if (card->options.hbm.mode != GU_HBM_OFF) {
+ 			card->hbm = gu_hbm_start(card->device.pdev, &card->options.hbm);
+ 			if (IS_ERR(card->hbm)) {
+@@ -513,12 +597,37 @@
+ static int __init gpu_unlock_init(void)
+ {
+ 	unsigned int flags = gu_sleep_lock();
++	unsigned int waited = 0;
+ 	int ret;
+ 
++	pr_info("gpu_unlock: usb4-safe-r6 3.0.0-beta (bar1=disabled relink=disabled p2p=disabled flr_gate=strict-fail-closed prearm=verified write-track=full unlocked-only-hooks=on recipe-align=on card_wait_ms=%u)\n",
++		card_wait_ms);
++	if (gu_usb4_quarantined) {
++		pr_err("gpu_unlock: USB4 quarantine latched from an earlier failed unlock; refusing reload until cold power-cycle\n");
++		gu_sleep_unlock(flags);
++		return -EBUSY;
++	}
+ 	/* Child PM devices cannot be added in the middle of a sleep transition. */
+ 	ret = gu_config_init();
++	if (!ret && gu_config_unlock_any() && card_wait_ms && !target_card_present()) {
++		pr_info("gpu_unlock: no target card ready yet; waiting up to %u ms for PCI/USB4 enumeration\n",
++			card_wait_ms);
++		while (waited < card_wait_ms && !target_card_present()) {
++			usleep_range(100000, 110000);
++			waited += 100;
++		}
++		if (target_card_present())
++			pr_info("gpu_unlock: target card BAR0 ready after ~%u ms\n", waited);
++		else
++			pr_warn("gpu_unlock: no target card with assigned BAR0 after %u ms; deferring (-ENODEV) so hotplug can retry\n",
++				waited);
++	}
+ 	if (!ret)
+ 		ret = collect_cards();
++	/* Never stay resident as an empty shell: returning -ENODEV lets the next
++	 * USB4 hotplug modalias / preload rule re-run gpu_unlock_init(). */
++	if (!ret && list_empty(&cards) && gu_config_unlock_any())
++		ret = -ENODEV;
+ 	if (!ret)
+ 		ret = activate_cards();
+ 	if (!ret)
+--- a/kernel/gpu_unlock/pcie.c
++++ b/kernel/gpu_unlock/pcie.c
+@@ -22,6 +22,47 @@
+ #define GU_RETRAIN_FALLBACK_MS  500
+ #define GU_RELINK_SETTLE_MS  200  /* the strap shadow latches after the writes */
+ 
++/* pci_is_thunderbolt_attached() only checks Intel TBT VSEC (is_thunderbolt).
++ * AMD Strix Halo USB4 (1022:150a root port -> ASMedia 1b21:2461 switch) has
++ * no Intel VSEC, so is_thunderbolt is false there.
++ *
++ * Strict fail-closed: returns false ONLY with positive proof of a complete
++ * direct, non-hotplug path (every upstream bridge is a non-hotplug PCIe port
++ * whose SLTCAP was read successfully with HPC/HPS clear, terminating on a
++ * real PCI root bus). Unknown/missing topology, non-PCIe bridges, or SLTCAP
++ * read failures all return true. */
++bool gu_pcie_needs_flr_gate(struct pci_dev *pdev)
++{
++	struct pci_dev *bridge;
++	bool saw_bridge = false;
++
++	if (pci_is_thunderbolt_attached(pdev) || !pci_is_pcie(pdev))
++		return true;
++
++	for (bridge = pci_upstream_bridge(pdev); bridge;
++	     bridge = pci_upstream_bridge(bridge)) {
++		u32 slot_cap = 0;
++
++		saw_bridge = true;
++		if (bridge->vendor == PCI_VENDOR_ID_ASMEDIA)
++			return true;
++		if (bridge->vendor == PCI_VENDOR_ID_AMD &&
++		    (bridge->device == 0x150a || bridge->device == 0x150b))
++			return true;
++		if (bridge->is_thunderbolt || bridge->is_hotplug_bridge)
++			return true;
++		if (!pci_is_pcie(bridge))
++			return true;
++		if (pcie_capability_read_dword(bridge, PCI_EXP_SLTCAP, &slot_cap))
++			return true;
++		if (slot_cap & (PCI_EXP_SLTCAP_HPC | PCI_EXP_SLTCAP_HPS))
++			return true;
++		if (!pci_upstream_bridge(bridge) && !pci_is_root_bus(bridge->bus))
++			return true;
++	}
++	return !saw_bridge;
++}
++
+ int gu_pcie_p2p_check(struct pci_dev *pdev, void __iomem *bar, resource_size_t len)
+ {
+ 	if (len < GU_P2P_SECURE_OFFSET + 4)
+--- a/kernel/gpu_unlock/pcie.h
++++ b/kernel/gpu_unlock/pcie.h
+@@ -7,6 +7,12 @@
+ struct gu_family;
+ struct pci_dev;
+ 
++/* Strict fail-closed topology gate: true for Thunderbolt/USB4,
++ * ASMedia switches, AMD USB4 root ports, hotplug-capable bridges, missing or
++ * unrecognized topology, or any SLTCAP read failure. Returns false ONLY when
++ * the full upstream chain positively proves a direct, non-hotplug root path. */
++bool gu_pcie_needs_flr_gate(struct pci_dev *pdev);
++
+ /* Verify the P2P read override installed by the privileged recipe. Disable
+  * the trap if its effective readback does not match. */
+ int gu_pcie_p2p_check(struct pci_dev *pdev, void __iomem *bar, resource_size_t len);
+--- a/kernel/gpu_unlock/recipes.c
++++ b/kernel/gpu_unlock/recipes.c
+@@ -415,7 +415,7 @@
+ /* cmpunlocker 2d10f891 bar1-resize-unlock.patch. These advertise BAR1 sizes
+  * up to 64 GiB and switch the decoder to 64 GiB at once, so gu_pcie_bar1_resize
+  * must follow them. */
+-static const struct gu_reg_write ga100_bar1[] = {
++static const struct gu_reg_write __maybe_unused ga100_bar1[] = {
+ 	GU_OPTIONAL(GU_XVE_BAR1_CYA_OFFSET,   0x00000030),
+ 	GU_OPTIONAL(GU_XVE_BAR1_REBAR_OFFSET, 0x8000000a),
+ };
+@@ -429,7 +429,7 @@
+  * XVE strap mirrors keep their fuse value (0x82057c reads 1, 0x8c1c0 bit 21
+  * reads 0), so every entry is optional and pcie.c judges the result by
+  * LnkCap2, not by these readbacks. */
+-static const struct gu_reg_write ga100_relink[] = {
++static const struct gu_reg_write __maybe_unused ga100_relink[] = {
+ 	GU_OPTIONAL(GU_OPT_PCIE_GEN23_OFFSET,  0x00000000),
+ 	GU_OPTIONAL(GU_OPT_PCIE_MAGIC_OFFSET,  0x00200000),
+ 	GU_OPTIONAL(GU_XP3G_VAL(0),            0x00000000),
+@@ -586,11 +586,16 @@
+ 	.selectors = GU_WRITE_TABLE(ampere_selectors),
+ 	.privileged = GU_WRITE_TABLE(ga100_privileged),
+ 	.rom = { .ecc = true, .p8_min_mhz = 135, .gpc_offset_mhz = 1000, .min_subrevision = 1 },
+-	.p2p = true,
+-	.relink = GU_WRITE_TABLE(ga100_relink),
+-	.bar1 = GU_WRITE_TABLE(ga100_bar1),
++	/* USB4-safe adaptation (ASMedia ASM2464PD / USB4 single-GPU eGPU):
++	 * Omit BAR1 64GB resize (bridge window teardown can drop the USB4 root link)
++	 * and PCIe Gen2 retrain (PCI_EXP_LNKCTL_RL on the downstream switch can freeze).
++	 * Disable multi-GPU P2P trap setup (8 Booter trap/PLM writes + secure-option
++	 * override write) which cannot be used on a single USB4 endpoint behind a
++	 * 64 MiB BAR1. Preserves 40GB VRAM geometry, full SM SS0/SS1 compute, and
++	 * HBM hwmon. */
++	.p2p = false,
+ 	.handover = GU_WRITE_TABLE(ga100_handover),
+-	.link_speed = 2,
++	.link_speed = 0,
+ 	.fw = &ga100_fw,
+ 	.booter = &sec2_ga100,
+ 	.loader = GU_FW_LOADER,
+@@ -772,8 +777,17 @@
+ 	for (i = 0; i < ARRAY_SIZE(tables); i++)
+ 		prefix += tables[i].count;
+ 	enable_count = ecc_enabled ? ecc->enabled.count : 0;
+-	/* Keep dependent ECC mode writes together on a fresh launch. */
+-	if (enable_count)
++	/* Keep dependent ECC mode writes on a fresh launch, and when a geometry
++	 * suffix would otherwise straddle a launch boundary (e.g. GA100 with
++	 * USB4-safe .p2p=false: prefix=44, 44 % 5 + 2 = 6 > 5), align
++	 * prefix up to a multiple of slots using the existing idempotent
++	 * tail-repeat (prepared[used] = prepared[used - 1] below). On GA100
++	 * the last prefix entry is GU_WRITE(GU_WPR1_ADDR_LO_OFFSET, 0x1ffffe00)
++	 * — an absolute write paired with WPR1_HI=0 that keeps WPR1 down and
++	 * adds no new register address. */
++	if (prefix && (enable_count ||
++	    (card->privileged.count &&
++	     card->privileged.count > slots - (prefix % slots))))
+ 		prefix = roundup(prefix, slots);
+ 	total = prefix + enable_count + card->privileged.count;
+ 	/* A geometry suffix must fit entirely in the last invocation. */
+--- a/kernel/gpu_unlock/unlock.c
++++ b/kernel/gpu_unlock/unlock.c
+@@ -37,6 +37,10 @@
+ #include "unlock.h"
+ #include "vbios.h"
+ 
++bool gu_usb4_quarantined;
++unsigned int gu_retained_cards;
++unsigned int gu_quarantined_cards;
++
+ enum gu_lifecycle { GU_ALLOCATED, GU_PUBLISHED, GU_ACTIVE, GU_STOCK, GU_QUIESCED };
+ struct unlock_transaction_page {
+ 	void *cpu;
+@@ -88,6 +92,11 @@
+ 	bool invocation_halted;
+ 	bool firmware_started;
+ 	bool retained;
++	bool quarantine_owned;
++	bool card_write_done;
++	bool handover_clean;
++	bool overrides_captured;
++	bool direct_flr_verified;
+ 	bool error_reported;
+ 	u32 bars[6];
+ 	u32 last_offset, last_value;
+@@ -188,6 +197,8 @@
+ 
+ static void write_bar(struct unlock_transaction_work *work, u32 offset, u32 value)
+ {
++	/* Set BEFORE the write so any later poll/readback failure is post-write. */
++	work->card_write_done = true;
+ 	writel(value, work->bar + offset);
+ }
+ 
+@@ -834,6 +845,7 @@
+ 	u16 command;
+ 	int ret;
+ 
++	work->card_write_done = true;
+ 	pci_set_master(work->pdev);
+ 	work->master = true;
+ 	if (diag_pci_word(work, false, PCI_COMMAND, &command) ||
+@@ -882,6 +894,7 @@
+ 	if (!work->card->family->frts) {
+ 		/* GA100 has no stock GSP-FRTS (kgspGetFrtsSize returns zero).
+ 		 * Its SEC2 Booter programs its own window on every launch. */
++		work->card_write_done = true;
+ 		pci_set_master(work->pdev);
+ 		work->master = true;
+ 		work->firmware_started = true;
+@@ -1023,6 +1036,7 @@
+ 		return GU_RESULT(-EIO);
+ 	dev_info(&work->pdev->dev, "gpu_unlock: requesting PreOS exit progress=%#x mode=%#x control=%#x\n",
+ 		 progress, mode, control);
++	work->card_write_done = true;
+ 	write_bar(work, GU_PREOS_REQUEST_OFFSET, request | GU_PREOS_EXIT_REQUEST);
+ 	ret = gu_falcon_poll(&io, control_reg, 1u << 4, 1u << 4, 10000, true, &control);
+ 	if (ret)
+@@ -1504,6 +1518,8 @@
+ static int run_host_writes(struct unlock_transaction_work *work,
+ 			   const struct gu_write_table *table, const char *stage)
+ {
++	if (table->count)
++		work->card_write_done = true;
+ 	return GU_RESULT(gu_host_writes(&work->pdev->dev, work->bar, work->bar_len,
+ 					table, stage));
+ }
+@@ -1650,6 +1666,7 @@
+ 			return GU_RESULT(ret);
+ 		}
+ 	}
++	work->card_write_done = true;
+ 	ret = gu_memory_finalize(&work->pdev->dev, work->bar, work->bar_len,
+ 				 family, work->ecc_enabled, &work->memory);
+ 	if (ret) {
+@@ -1686,6 +1703,8 @@
+ 		gu_inforom_log_ga100(&work->pdev->dev, work->bar, work->bar_len, "handover");
+ 		gu_ecc_log(&work->pdev->dev, work->bar, work->bar_len, "handover");
+ 	}
++	/* Positive proof: every handover write and readback check succeeded. */
++	work->handover_clean = true;
+ 	return 0;
+ }
+ 
+@@ -1770,6 +1789,163 @@
+ 	return 0;
+ }
+ 
++/* USB4 fault gate: validate config space, safe BAR1 size, and tunnel
++ * link state before any firmware is launched on a Thunderbolt/USB4 endpoint. */
++static int usb4_preflight_gate(struct unlock_transaction_work *work)
++{
++	const struct gu_family *family = work->card->family;
++	struct pci_dev *bridge = pci_upstream_bridge(work->pdev);
++	resource_size_t bar1_len = pci_resource_len(work->pdev, 1);
++	u32 identity = ~0u, lnkcap = 0;
++	u16 ep_sta = 0xffff, up_sta = 0xffff;
++	int ret;
++
++	if (family->bar1.count || family->link_speed) {
++		dev_err(&work->pdev->dev,
++			"gpu_unlock: USB4 fault gate: recipe enables BAR1 resize (%zu) or PCIe relink (Gen%u); refusing on Thunderbolt/USB4\n",
++			family->bar1.count, family->link_speed);
++		return GU_RESULT(-EOPNOTSUPP);
++	}
++	if (bar1_len != (64ull << 20)) {
++		dev_err(&work->pdev->dev,
++			"gpu_unlock: USB4 fault gate: unexpected BAR1 length %#llx (expected 64 MiB); refusing transaction\n",
++			(unsigned long long)bar1_len);
++		return GU_RESULT(-EOPNOTSUPP);
++	}
++	ret = diag_pci_dword(work, false, PCI_VENDOR_ID, &identity);
++	if (ret || identity != pci_identity(work->pdev)) {
++		dev_err(&work->pdev->dev,
++			"gpu_unlock: USB4 fault gate: config identity mismatch (%#x, ret=%d)\n",
++			identity, ret);
++		return GU_RESULT(ret ? ret : -ENODEV);
++	}
++	ret = pcie_capability_read_word(work->pdev, PCI_EXP_LNKSTA, &ep_sta);
++	if (ret || ep_sta == 0xffff || !(ep_sta & PCI_EXP_LNKSTA_CLS)) {
++		dev_err(&work->pdev->dev,
++			"gpu_unlock: USB4 fault gate: endpoint link down (sta=%#x ret=%d)\n",
++			ep_sta, ret);
++		return GU_RESULT(ret ? pcibios_err_to_errno(ret) : -ENODEV);
++	}
++	if (bridge && pci_is_pcie(bridge)) {
++		ret = pcie_capability_read_word(bridge, PCI_EXP_LNKSTA, &up_sta);
++		if (ret || up_sta == 0xffff || !(up_sta & PCI_EXP_LNKSTA_CLS)) {
++			dev_err(&work->pdev->dev,
++				"gpu_unlock: USB4 fault gate: upstream bridge link down (up_sta=%#x ret=%d)\n",
++				up_sta, ret);
++			return GU_RESULT(ret ? pcibios_err_to_errno(ret) : -ENODEV);
++		}
++		if (!pcie_capability_read_dword(bridge, PCI_EXP_LNKCAP, &lnkcap) &&
++		    (lnkcap & PCI_EXP_LNKCAP_DLLLARC) && !(up_sta & PCI_EXP_LNKSTA_DLLLA)) {
++			dev_err(&work->pdev->dev,
++				"gpu_unlock: USB4 fault gate: upstream bridge data link inactive (up_sta=%#x)\n",
++				up_sta);
++			return GU_RESULT(-ENODEV);
++		}
++	}
++	dev_info(&work->pdev->dev,
++		 "gpu_unlock: USB4 fault gate preflight passed (bar1=%llu MiB ep_lnk=%#x up_lnk=%#x); BAR1 resize/relink disabled\n",
++		 (unsigned long long)(bar1_len >> 20), ep_sta, up_sta);
++	return 0;
++}
++
++/* Read back driver_override under its spinlock so isolation is verified,
++ * never assumed from a void/log-only call. */
++static bool quarantine_is_armed(struct device *dev)
++{
++	bool armed;
++
++	guard(spinlock)(&dev->driver_override.lock);
++	armed = dev->driver_override.name &&
++		!strcmp(dev->driver_override.name, GU_QUARANTINE_DRIVER);
++	return armed;
++}
++
++/* Arm PCI driver-core binding isolation BEFORE any BAR0/firmware write.
++ * If the card already carries an override (quarantine or admin policy) or
++ * the override cannot be set and verified, fail closed before touching the
++ * card; an untouched cold card is safe for stock nvidia to bind as 10GB. */
++static int quarantine_arm(struct unlock_transaction_work *work)
++{
++	struct device *dev = &work->pdev->dev;
++	int ret;
++
++	if (device_has_driver_override(dev)) {
++		if (quarantine_is_armed(dev))
++			dev_err(dev, "gpu_unlock: card is quarantined (%s); refusing unlock until cold power-cycle\n",
++				GU_QUARANTINE_DRIVER);
++		else
++			dev_err(dev, "gpu_unlock: card has an existing driver_override; refusing to override admin policy\n");
++		return -EBUSY;
++	}
++	ret = device_set_driver_override(dev, GU_QUARANTINE_DRIVER);
++	if (ret || !quarantine_is_armed(dev)) {
++		dev_err(dev, "gpu_unlock: cannot arm driver_override quarantine (ret=%d); aborting before any firmware/BAR0 write\n",
++			ret);
++		return ret ? ret : -EIO;
++	}
++	work->quarantine_owned = true;
++	dev_dbg(dev, "gpu_unlock: pre-write driver_override quarantine armed and verified\n");
++	return 0;
++}
++
++/* Fail-closed enforcement on every post-write failure, retained-DMA, or
++ * unwind/disarm error path. Never clears an existing quarantine. */
++static void quarantine_enforce(struct unlock_transaction_work *work, const char *reason)
++{
++	struct device *dev = &work->pdev->dev;
++	int ret = 0;
++
++	gu_usb4_quarantined = true;
++	if (!quarantine_is_armed(dev))
++		ret = device_set_driver_override(dev, GU_QUARANTINE_DRIVER);
++	if (ret || !quarantine_is_armed(dev))
++		dev_crit(dev, "gpu_unlock: CRITICAL: driver_override quarantine unconfirmed (%s ret=%d); BME off and module pinned\n",
++			 reason, ret);
++	else
++		dev_err(dev, "gpu_unlock: PCI driver_override quarantine active (%s); nvidia/nouveau binding blocked until cold power-cycle\n",
++			reason);
++}
++
++/* Disarm temporary isolation ONLY after a verified clean handover (or a
++ * pre-firmware abort / completed direct-link FLR) with clean unwind. */
++static int quarantine_disarm(struct unlock_transaction_work *work)
++{
++	struct device *dev = &work->pdev->dev;
++	int ret;
++
++	if (!work->quarantine_owned)
++		return 0;
++	ret = device_set_driver_override(dev, "");
++	if (ret || quarantine_is_armed(dev)) {
++		dev_err(dev, "gpu_unlock: failed to verify driver_override clear (ret=%d); keeping card isolated\n",
++			ret);
++		quarantine_enforce(work, "disarm-unconfirmed");
++		return ret ? ret : -EIO;
++	}
++	work->quarantine_owned = false;
++	return 0;
++}
++
++/* On an ASM2464/USB4 tunnel an endpoint FLR followed by pci_restore_state()
++ * can wedge the hotplug port and host. Quarantine with BME off, keep DMA
++ * buffers pinned until cold power-cycle, and enforce driver_override so the
++ * PCI core refuses to bind nvidia (or any driver) to the quarantined card. */
++static void usb4_quarantine_failed_unlock(struct unlock_transaction_work *work, int error)
++{
++	u16 cmd = 0xffff;
++
++	pci_clear_master(work->pdev);
++	work->master = false;
++	if (pci_read_config_word(work->pdev, PCI_COMMAND, &cmd))
++		cmd = 0xffff;
++	quarantine_enforce(work, "usb4-post-firmware-failure");
++	dev_err(&work->pdev->dev,
++		"gpu_unlock: USB4 fault gate: unlock failed (%d) after firmware start; "
++		"pcie_flr()/pci_restore_state() suppressed to protect USB4 tunnel; "
++		"BME_off=%u command=%#x; card quarantined until cold power-cycle\n",
++		error, cmd != 0xffff && !(cmd & PCI_COMMAND_MASTER), cmd);
++}
++
+ int gpu_unlock_run(const struct gu_device *device, const struct gpu_unlock_shared *shared,
+ 			  enum gu_unlock_mode mode)
+ {
+@@ -1778,6 +1954,8 @@
+ 	const struct gpu_unlock_firmware *assets;
+ 	const struct gpu_unlock_booter *booter;
+ 	bool resume = mode != GU_UNLOCK_BOOT;
++	bool proven_clean_handover, proven_zero_write_abort, proven_direct_flr;
++	bool keep_quarantine_pin;
+ 	int ret, cleanup;
+ 
+ 	if (mode < GU_UNLOCK_BOOT || mode > GU_UNLOCK_RUNTIME_RESUME)
+@@ -1819,6 +1997,10 @@
+ 	}
+ 	if (!ret && !resume)
+ 		ret = check_devres_empty(work, "entry");
++	/* Fail-closed binding isolation must be armed and verified BEFORE any
++	 * PCI config/BAR0 claim or firmware launch. */
++	if (!ret && !resume)
++		ret = quarantine_arm(work);
+ 	if (!ret)
+ 		ret = unlock_transaction_claim(work);
+ 	if (!ret) {
+@@ -1827,6 +2009,8 @@
+ 		    ((chip >> 20) & 0x1ff) != work->card->chip)
+ 			ret = GU_RESULT(-ENODEV);
+ 	}
++	if (!ret && !resume && gu_pcie_needs_flr_gate(work->pdev))
++		ret = usb4_preflight_gate(work);
+ 	if (!ret)
+ 		ret = unlock_transaction_layout(work);
+ 	if (!ret)
+@@ -1836,6 +2020,10 @@
+ 	if (!ret)
+ 		ret = unlock_transaction_preos(work);
+ 	if (!ret && work->card->family->ecc) {
++		/* Paged InfoROM reads in read_prom() write GU_ROM_ADDR_OFFSET_2
++		 * before FWSEC starts; mark before any ECC/InfoROM access so a
++		 * subsequent failure can never pass proven_zero_write_abort. */
++		work->card_write_done = true;
+ 		ret = gu_ecc_read_mode(&pdev->dev, work->bar, work->bar_len,
+ 				       work->card->family->ecc,
+ 				       &work->ecc_enabled);
+@@ -1878,15 +2066,25 @@
+ 		ret = unlock_transaction_handover(work);
+ 	/* Capture ROM while the transaction still enables PCI memory access.
+ 	 * Unwind restores the entry command, which may disable BAR0 decoding. */
+-	if (!ret && !resume)
++	if (!ret && !resume) {
+ 		ret = gu_overrides_capture(device);
++		if (!ret)
++			work->overrides_captured = true;
++	}
+ out:
+ 	/* Never leave the write payload published for a later stock boot. */
+ 	if (ret && (work->state == GU_PUBLISHED || work->state == GU_ACTIVE))
+ 		restore_stock_signature(work);
+ 	/* The error stays the result even when the FLR cleans up. */
+-	if (ret && work->firmware_started)
+-		unlock_transaction_flr(work);
++	if (ret && work->firmware_started) {
++		if (gu_pcie_needs_flr_gate(work->pdev)) {
++			usb4_quarantine_failed_unlock(work, ret);
++		} else if (unlock_transaction_flr(work) || work->state != GU_QUIESCED) {
++			quarantine_enforce(work, "direct-flr-incomplete");
++		} else {
++			work->direct_flr_verified = true;
++		}
++	}
+ 	work->error_reported = false;
+ 	cleanup = unlock_transaction_unwind(work);
+ 	if (work->pci_save_attempted) {
+@@ -1908,14 +2106,55 @@
+ 	}
+ 	if (!ret)
+ 		ret = cleanup;
++	/*
++	 * Positive-proof-only isolation resolution (never infer safety from
++	 * GU_QUIESCED or !firmware_started alone):
++	 *  1. proven_clean_handover: ret==0, clean unwind, non-retained, every
++	 *     handover write/check succeeded, and overrides captured (boot);
++	 *  2. proven_zero_write_abort: ret!=0 before ANY BAR0/firmware write
++	 *     (state==GU_ALLOCATED, !card_write_done, !firmware_started) with
++	 *     verified clean unwind, so the card is still pristine stock;
++	 *  3. proven_direct_flr: non-gated direct link where full FLR + post-FLR
++	 *     identity/BAR/GFW/quiesce/WPR2 checks succeeded with clean unwind.
++	 * Every gated (USB4) ret!=0 path, any post-write failure (including PreOS
++	 * write-then-poll-fail or late handover/capture failure), any unwind or
++	 * disarm error keeps driver_override=gpu_unlock_quarantined, BME off, and
++	 * pins the module so the quarantine latch survives until cold power-off.
++	 */
++	proven_clean_handover = !ret && !cleanup && !work->retained &&
++				work->handover_clean &&
++				(work->resume || work->overrides_captured);
++	proven_zero_write_abort = ret && !work->retained && !cleanup &&
++				  !work->card_write_done && !work->firmware_started &&
++				  work->state == GU_ALLOCATED;
++	proven_direct_flr = ret && !work->retained && !cleanup &&
++			    work->direct_flr_verified;
++
++	if (work->quarantine_owned &&
++	    (proven_clean_handover || proven_zero_write_abort || proven_direct_flr)) {
++		int disarm_ret = quarantine_disarm(work);
++
++		if (disarm_ret)
++			ret = disarm_ret;
++	}
++	keep_quarantine_pin = work->retained || quarantine_is_armed(&pdev->dev);
+ 	dev_info(&pdev->dev,
+-		 "gpu_unlock: stage=handoff ret=%d state=%u retained=%u pages=%u/%u cleanup=%d\n",
+-		 ret, work->state, work->retained, work->pages_allocated,
+-		 work->page_count, cleanup);
+-	if (work->retained) {
+-		/* Firmware may still DMA into these buffers: keep them, the device
+-		 * reference and this module until the next power off. */
+-		dev_err(&pdev->dev, "firmware did not stop; keeping its DMA buffers until power off\n");
++		 "gpu_unlock: stage=handoff ret=%d state=%u retained=%u writes=%u handover_clean=%u direct_flr=%u quarantined=%u pin=%u pages=%u/%u cleanup=%d\n",
++		 ret, work->state, work->retained, work->card_write_done,
++		 work->handover_clean, work->direct_flr_verified,
++		 quarantine_is_armed(&pdev->dev), keep_quarantine_pin,
++		 work->pages_allocated, work->page_count, cleanup);
++	if (keep_quarantine_pin) {
++		pci_clear_master(pdev);
++		quarantine_enforce(work, work->retained ? "dma-buffers-retained" :
++				   "post-write-or-unproven-failure");
++		if (work->retained) {
++			gu_retained_cards++;
++			dev_err(&pdev->dev, "firmware did not stop; keeping its DMA buffers until power off\n");
++		} else {
++			gu_quarantined_cards++;
++			dev_err(&pdev->dev, "card binding isolation active; keeping module pinned in quarantine-only mode until cold power-cycle\n");
++		}
+ 		__module_get(THIS_MODULE);
+ 		return ret;
+ 	}
+--- a/kernel/gpu_unlock/unlock.h
++++ b/kernel/gpu_unlock/unlock.h
+@@ -4,6 +4,20 @@
+ 
+ #include "firmware.h"
+ 
++#define GU_QUARANTINE_DRIVER "gpu_unlock_quarantined"
++
++/* Latched when an unlock fails after firmware start on a tunneled/hotplug
++ * link (or when isolation cannot be confirmed), blocking driver binding. */
++extern bool gu_usb4_quarantined;
++
++/* Number of transactions whose DMA buffers had to be retained until power
++ * off because firmware quiescence could not be proven. */
++extern unsigned int gu_retained_cards;
++
++/* Number of post-write/unproven failed cards whose module must stay pinned
++ * in quarantine-only mode until cold power-cycle even after DMA unwind. */
++extern unsigned int gu_quarantined_cards;
++
+ enum gu_unlock_mode {
+ 	GU_UNLOCK_BOOT,
+ 	GU_UNLOCK_RESUME,
+--- a/kernel/gpu_unlock/vram.h
++++ b/kernel/gpu_unlock/vram.h
+@@ -6,7 +6,7 @@
+ 
+ struct pci_dev;
+ 
+-/* Stage cards during enumeration. Start polling after the unlocks finish. */
++/* Stage successfully unlocked cards after handover. Start polling at publish. */
+ void gu_vram_add(struct pci_dev *pdev, enum gu_vram kind);
+ void gu_vram_publish(void);
+ void gu_vram_remove(void);
