@@ -192,5 +192,13 @@ sudo ./scripts/rollback.sh --keep-omit-nvidia
 - 执行正反向断言：确认磁盘/DKMS/initrd 中零 `gpu_unlock` 残留、原厂 `nvidia` DKMS 完好、`/etc/default/grub` SHA256 未变。
 
 ### 2. 未验证边界说明
-- 本方案的核心验证聚焦于 **冷启完整解锁链路、40960 MiB 识别、38 GiB 同时常驻防混叠全量回读与无损回滚**；
+- 本方案的核心验证聚焦于 **冷启完整解锁链路、40960 MiB 识别、38 GiB 同时常驻防混叠全量回读、空载防掉卡加固与无损回滚**；
 - 长时间满载（250W+）散热热稳定性与系统休眠唤醒（suspend/resume）恢复高度依赖具体显卡坞散热改造与主板 ACPI 行为，部署生产负载前请自行结合温控与压力测试充分验证。
+
+---
+
+## 七、USB4 空载掉卡（`Xid 79`）防掉卡加固延伸
+
+在 24/7 空载运行中若出现 `Xid 79` / `header type 7f` 掉卡而 USB4 桥片仍在线，需同步排查主机侧四层节能缺口（ASPM、发行版 `71-nvidia.rules` 在 `bind` 时强制覆写 `power/control=auto`、Thunderbolt 路由器长期 `suspended`、`nvidia-persistenced --no-persistence-mode`）与显卡坞内置电源联动行为。特别注意：**Linux 7.0+ 下严禁使用 `pcie_aspm=off`**（会破坏 ACPI `_OSC`/`pciehp` 导致 USB4 重建隧道后 BAR 未编程），必须使用 **`pcie_aspm.policy=performance`**。
+
+完整根因实证、四层加固方案与一键部署/校验/回滚脚本见 **[`docs/usb4-idle-drop-hardening-zh.md`](usb4-idle-drop-hardening-zh.md)** 与 [`scripts/harden-usb4-idle.sh`](../scripts/harden-usb4-idle.sh)。

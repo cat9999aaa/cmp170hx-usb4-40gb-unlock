@@ -21,6 +21,7 @@ On USB4/Thunderbolt tunneled PCIe bridges, upstream BAR1 64 GiB resize teardown,
 3. **USB4 / `boltd` / `nvidia-powerd` Boot Race Decoupling**: Masks `nvidia-powerd.service` (preserving original state for rollback), omits `nvidia*` and `gpu_unlock` from `initrd` via `dracut`, preloads `gpu_unlock` via udev (`79-gpu-unlock-usb4-safe.rules`) before `80-drivers.rules`, and adds bounded `card_wait_ms` + `-ENODEV` hotplug deferral.
 4. **Overflow-Safe `gu_recipe_prepare()` Slot Alignment (`44 → 45`)**: Pads the prefix by 1 idempotent `WPR1_ADDR_LO` write only when the geometry suffix would straddle a 5-slot Booter launch boundary, cleanly fitting `FBPA_CFG1` + `LOCAL_MEMORY_RANGE` in the final frame (`47` writes / `10` launches, ECC off).
 5. **Offline Real-`recipes.c` Verification & 38 GiB Anti-Alias Readback**: Ships an offline ASan/UBSan/LSan test suite (real `recipes.c` + 26 semantic tamper-negative cases + 13 synthetic boot-log gates + `bwrap` rollback sandbox) and a 38 GiB simultaneous resident 64-bit readback verifier (`5,100,273,664` qwords, `0` mismatch).
+6. **USB4 Idle-Drop Hardening (`scripts/harden-usb4-idle.sh`)**: Eliminates idle `Xid 79` / `header type 7f` bus-drops without breaking USB4 hotplug — uses `pcie_aspm.policy=performance` via `/etc/default/grub.d/` drop-in (**never `pcie_aspm=off`**, which causes Linux 7.0+ ACPI `_OSC` to refuse `pciehp` OS control and breaks USB4 BAR assignment), overrides distro `71-nvidia.rules` (`ACTION=="bind"` reverting `power/control=auto`) with `99-gpu-unlock-usb4-pm.rules` + a boot-time sweep oneshot locking PCIe & Thunderbolt routers to `active`/`d3cold_allowed=0`, and enables `nvidia-persistenced --persistence-mode`.
 
 ### Quick Start (Summary)
 ```bash
@@ -33,12 +34,18 @@ On USB4/Thunderbolt tunneled PCIe bridges, upstream BAR1 64 GiB resize teardown,
 # 3. Live DKMS installation (keeps stock nvidia untouched; does not reboot)
 sudo ./scripts/install-usb4-safe.sh
 
-# 4. Shut down host cleanly -> unplug eGPU dock AC power 15–30s -> cold boot
-# 5. Final 40GB + 38 GiB simultaneous anti-alias readback verification
+# 4. (Recommended for 24/7 USB4 eGPU) Harden against idle Xid 79 drops
+./scripts/harden-usb4-idle.sh --dry-run
+sudo ./scripts/harden-usb4-idle.sh --apply
+
+# 5. Shut down host cleanly -> unplug eGPU dock AC power 60s -> cold boot
+# 6. Final 40GB + 38 GiB simultaneous anti-alias readback & hardening verification
 ./scripts/verify-40gb.sh --require-40gb
+sudo ./scripts/harden-usb4-idle.sh --verify
 
 # Rollback to stock 10GB baseline at any time
 sudo ./scripts/rollback.sh --keep-omit-nvidia
+sudo ./scripts/harden-usb4-idle.sh --rollback
 ```
 
 ---
@@ -78,11 +85,13 @@ sudo ./scripts/rollback.sh --keep-omit-nvidia
 ├── LICENSE                         # GPL-2.0-only（与上游 Zagitta/gpu-unlock 一致）
 ├── README.md                       # 本说明文档
 ├── docs/
-│   └── methodology-zh.md           # 完整工程方法论、排障指南与 gpcprobe 只读评估手册
+│   ├── methodology-zh.md           # 完整工程方法论、排障指南与 gpcprobe 只读评估手册
+│   └── usb4-idle-drop-hardening-zh.md # USB4 空载掉卡（Xid 79）根因分析、pcie_aspm=off 避坑与四层防掉卡加固指南
 ├── patches/
 │   └── gpu-unlock-usb4-safe.patch  # usb4-safe-r6 补丁（基于 Zagitta/gpu-unlock 3.0.0-beta 9c121fc27）
 ├── scripts/
 │   ├── install-usb4-safe.sh        # 自动化 DKMS 安装/预检/只读核验脚本（--dry-run / --verify-only）
+│   ├── harden-usb4-idle.sh         # USB4/PCIe 空载防掉卡加固脚本（pcie_aspm.policy=performance / 99-udev / persistenced）
 │   ├── rollback.sh                 # 加固型无损回滚脚本（--keep-omit-nvidia / --dry-run）
 │   └── verify-40gb.sh              # 38 GiB 同时常驻防混叠回读与全启动日志门禁校验脚本
 └── tests/
@@ -148,6 +157,9 @@ sudo ./scripts/install-usb4-safe.sh --verify-only
 2. **切勿对隔离态（quarantine）显卡执行热卸载或强行探测**：
    - 若启动日志或 `/sys/module/gpu_unlock/parameters/usb4_quarantined` 为 `Y`（或 PCI `driver_override` 为 `gpu_unlock_quarantined`），说明本次解锁在写卡后触发了安全隔离。
    - 此时**严禁**执行 `rmmod gpu_unlock`、清空 `driver_override`、强行 `nvidia-smi`/CUDA 或加载 `gpcprobe`。正确做法是保存日志后执行“关机 + 显卡坞断电 15–30 秒冷启”。
+3. **空载掉卡（`Xid 79` / `header type 7f`）与 `pcie_aspm=off` 致命避坑**：
+   - 在 24/7 空载运行中若出现 `Xid 79` 脱总线而 USB4 桥片仍在线，通常由主机侧 PCIe ASPM、`/usr/lib/udev/rules.d/71-nvidia.rules`（`ACTION=="bind"` 将 `power/control` 重置为 `auto`）、Thunderbolt 路由器长期 `suspended`、`nvidia-persistenced --no-persistence-mode` 或显卡坞电源轻载联动诱发。
+   - **切勿在 GRUB 中使用 `pcie_aspm=off`**（在 Linux 7.0+ 会令 ACPI `_OSC` 拒绝接管 `PCIeHotplug`/`pciehp`，导致 USB4 隧道重建后 BAR 全零与探卡失败），应使用 **`pcie_aspm.policy=performance`**。详见 **[`docs/usb4-idle-drop-hardening-zh.md`](docs/usb4-idle-drop-hardening-zh.md)** 并使用 `sudo ./scripts/harden-usb4-idle.sh --apply` 一键加固。
 
 ---
 
